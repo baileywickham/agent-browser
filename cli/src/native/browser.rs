@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
 use super::cdp::chrome::{
-    auto_connect_cdp, launch_chrome, ChromeProcess, LaunchOptions, CHROME_STARTUP_BUDGET,
+    auto_connect_cdp, launch_chrome, AutoConnectTarget, ChromeProcess, LaunchOptions,
+    CHROME_STARTUP_BUDGET,
 };
 use super::cdp::client::{
     is_session_detached_error, is_target_crashed_error, is_transport_failure_error, CdpClient,
@@ -1507,8 +1508,12 @@ impl BrowserManager {
     }
 
     pub async fn connect_auto() -> Result<Self, String> {
-        let ws_url = auto_connect_cdp().await?;
-        Self::connect_cdp(&ws_url).await
+        match auto_connect_cdp().await? {
+            AutoConnectTarget::Connected { client, ws_url } => {
+                Self::connect_cdp_prepared(PreparedCdp::from_client(*client, ws_url)).await
+            }
+            AutoConnectTarget::Url(ws_url) => Self::connect_cdp(&ws_url).await,
+        }
     }
 
     async fn discover_and_attach_targets(&mut self) -> Result<(), String> {
@@ -9335,5 +9340,34 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    /// `--auto-connect` must reuse the WebSocket verified against
+    /// `DevToolsActivePort` instead of closing it and dialing again, since
+    /// Chrome 144+ prompts "Allow remote debugging?" once per connection.
+    #[tokio::test]
+    async fn connect_auto_reuses_verified_devtools_active_port_socket() {
+        use super::super::cdp::chrome::get_chrome_user_data_dirs;
+
+        // `start_mock_cdp_connect` accepts exactly one TCP/WebSocket connection.
+        let (url, _activations) = start_mock_cdp_connect(vec![("ALIVE", true)], false).await;
+        let parsed = url::Url::parse(&url).unwrap();
+        let home = tempfile::TempDir::new().unwrap();
+        let env = crate::test_utils::EnvGuard::new(&["HOME", "LOCALAPPDATA", "XDG_CONFIG_HOME"]);
+        env.set("HOME", home.path().to_str().unwrap());
+        env.set("LOCALAPPDATA", home.path().to_str().unwrap());
+        env.set("XDG_CONFIG_HOME", home.path().to_str().unwrap());
+        let dir = get_chrome_user_data_dirs().remove(0);
+        std::fs::create_dir_all(&dir).unwrap();
+        let active_port = format!("{}\n{}\n", parsed.port().unwrap(), parsed.path());
+        std::fs::write(dir.join("DevToolsActivePort"), active_port).unwrap();
+
+        let mut mgr = tokio::time::timeout(Duration::from_secs(10), BrowserManager::connect_auto())
+            .await
+            .expect("connect_auto must not hang waiting for a second connection")
+            .expect("connect_auto should attach over the single verified socket");
+        assert_eq!(mgr.pages.len(), 1);
+        assert_eq!(mgr.ws_url, url);
+        let _ = mgr.close().await;
     }
 }

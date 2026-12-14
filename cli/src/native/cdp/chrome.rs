@@ -10,6 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+use super::client::CdpClient;
 use super::discovery::discover_cdp_url;
 use crate::ca_bundle::CaBundle;
 use crate::native::error_code;
@@ -1682,13 +1683,37 @@ pub fn read_devtools_active_port(user_data_dir: &Path) -> Option<(u16, String)> 
     Some((port, ws_path))
 }
 
-pub async fn auto_connect_cdp() -> Result<String, String> {
+/// Result of `--auto-connect` discovery.
+///
+/// Chrome 144+ prompts "Allow remote debugging?" once per WebSocket connection.
+/// Keeping the verified `CdpClient` alive in [`Self::Connected`] lets the
+/// caller attach over that same socket instead of closing it and dialing again.
+pub enum AutoConnectTarget {
+    Connected {
+        client: Box<CdpClient>,
+        ws_url: String,
+    },
+    Url(String),
+}
+
+impl std::fmt::Debug for AutoConnectTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connected { ws_url, .. } => {
+                f.debug_struct("Connected").field("ws_url", ws_url).finish()
+            }
+            Self::Url(ws_url) => f.debug_tuple("Url").field(ws_url).finish(),
+        }
+    }
+}
+
+pub async fn auto_connect_cdp() -> Result<AutoConnectTarget, String> {
     let user_data_dirs = get_chrome_user_data_dirs();
 
     for dir in &user_data_dirs {
         if let Some((port, ws_path)) = read_devtools_active_port(dir) {
             match resolve_cdp_from_active_port(port, &ws_path).await {
-                Ok(ws_url) => return Ok(ws_url),
+                Ok(target) => return Ok(target),
                 // Chrome is alive and still showing the permission prompt.
                 // Probing further would open another prompt (#1365).
                 Err(ActivePortError::AwaitingApproval) => {
@@ -1699,29 +1724,36 @@ pub async fn auto_connect_cdp() -> Result<String, String> {
                 }
                 Err(ActivePortError::Unreachable(_)) => {}
             }
-            // Port is dead — remove the stale file so future runs skip it.
-            let stale = dir.join("DevToolsActivePort");
-            let _ = std::fs::remove_file(&stale);
+            // Only remove DevToolsActivePort when nothing is listening on the
+            // port. If Chrome is still listening (e.g. macOS with no open
+            // windows, or a dismissed prompt), deleting the file breaks future
+            // attaches until remote debugging is toggled (#2947).
+            if is_loopback_port_refused(port).await {
+                let stale = dir.join("DevToolsActivePort");
+                let _ = std::fs::remove_file(&stale);
+            }
         }
     }
 
     // Fallback: probe common ports
     for port in [9222u16, 9229] {
         if let Ok(ws_url) = discover_cdp_url("127.0.0.1", port, None).await {
-            return Ok(ws_url);
+            return Ok(AutoConnectTarget::Url(ws_url));
         }
     }
 
     Err("No running Chrome instance found. Launch Chrome with --remote-debugging-port or use --cdp.".to_string())
 }
 
-/// Resolve a CDP WebSocket URL from a DevToolsActivePort entry.
+/// Resolve a CDP WebSocket from a DevToolsActivePort entry.
 ///
-/// Tries the exact WebSocket path from DevToolsActivePort first (single
-/// prompt on M144+), then falls back to legacy HTTP discovery for older
-/// Chrome versions. This order avoids triggering duplicate remote-debugging
-/// permission prompts (#1210, #1206).
-async fn resolve_cdp_from_active_port(port: u16, ws_path: &str) -> Result<String, ActivePortError> {
+/// Dials the exact WebSocket path from DevToolsActivePort first and keeps the
+/// verified `CdpClient` open so Chrome 144+ only prompts once (#1210, #1206),
+/// then falls back to legacy HTTP discovery for older Chrome versions.
+async fn resolve_cdp_from_active_port(
+    port: u16,
+    ws_path: &str,
+) -> Result<AutoConnectTarget, ActivePortError> {
     resolve_cdp_from_active_port_within(port, ws_path, AUTO_CONNECT_WS_VERIFY_TIMEOUT).await
 }
 
@@ -1737,17 +1769,17 @@ async fn resolve_cdp_from_active_port_within(
     port: u16,
     ws_path: &str,
     timeout: Duration,
-) -> Result<String, ActivePortError> {
+) -> Result<AutoConnectTarget, ActivePortError> {
     let ws_url = format!("ws://127.0.0.1:{}{}", port, ws_path);
     match verify_ws_endpoint(&ws_url, timeout).await {
-        WsVerify::Live => return Ok(ws_url),
+        WsVerify::Live(client) => return Ok(AutoConnectTarget::Connected { client, ws_url }),
         WsVerify::TimedOut => return Err(ActivePortError::AwaitingApproval),
         WsVerify::Failed => {}
     }
 
     // Pre-M144 fallback: HTTP endpoints (/json/version, /json/list, etc.)
     if let Ok(ws_url) = discover_cdp_url("127.0.0.1", port, None).await {
-        return Ok(ws_url);
+        return Ok(AutoConnectTarget::Url(ws_url));
     }
 
     Err(ActivePortError::Unreachable(format!(
@@ -1764,38 +1796,52 @@ async fn resolve_cdp_from_active_port_within(
 const AUTO_CONNECT_WS_VERIFY_TIMEOUT: Duration = Duration::from_secs(20);
 
 enum WsVerify {
-    Live,
+    Live(Box<CdpClient>),
     TimedOut,
     Failed,
 }
 
-/// Verify that a WebSocket endpoint is a live CDP server by sending
-/// `Browser.getVersion` and checking for a valid response.
-async fn verify_ws_endpoint(ws_url: &str, timeout: Duration) -> WsVerify {
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::Message;
+/// Returns true only when `127.0.0.1:<port>` actively refuses a TCP connect,
+/// proving no process is listening on the port recorded in `DevToolsActivePort`.
+async fn is_loopback_port_refused(port: u16) -> bool {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await,
+        Ok(Err(err))
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::AddrNotAvailable
+            )
+    )
+}
 
-    let result = tokio::time::timeout(timeout, async {
-        let (mut ws, _) = tokio_tungstenite::connect_async(ws_url).await.ok()?;
-        let cmd = r#"{"id":1,"method":"Browser.getVersion"}"#;
-        ws.send(Message::Text(cmd.into())).await.ok()?;
-        while let Some(Ok(msg)) = ws.next().await {
-            if let Message::Text(text) = msg {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    if v.get("id").and_then(|id| id.as_u64()) == Some(1) {
-                        let _ = ws.close(None).await;
-                        return Some(());
-                    }
-                }
-            }
+/// Connect to a CDP WebSocket endpoint and verify it answers `Browser.getVersion`,
+/// returning the live `CdpClient` so the caller can reuse the approved socket.
+async fn verify_ws_endpoint(ws_url: &str, timeout: Duration) -> WsVerify {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let client = match tokio::time::timeout_at(deadline, CdpClient::connect(ws_url)).await {
+        Ok(Ok(client)) => client,
+        Ok(Err(_)) => return WsVerify::Failed,
+        Err(_) => return WsVerify::TimedOut,
+    };
+    match tokio::time::timeout_at(
+        deadline,
+        client.send_command("Browser.getVersion", None, None),
+    )
+    .await
+    {
+        Ok(Ok(_)) => WsVerify::Live(Box::new(client)),
+        Ok(Err(_)) => {
+            client.close().await;
+            WsVerify::Failed
         }
-        None
-    })
-    .await;
-    match result {
-        Ok(Some(())) => WsVerify::Live,
-        Ok(None) => WsVerify::Failed,
-        Err(_) => WsVerify::TimedOut,
+        Err(_) => {
+            client.close().await;
+            WsVerify::TimedOut
+        }
     }
 }
 
@@ -4379,13 +4425,18 @@ exec sleep 60
 
         let result = resolve_cdp_from_active_port(port, &ws_path).await;
         assert!(result.is_ok(), "should succeed: {:?}", result);
-        let url = result.unwrap();
-        assert!(
-            url.contains("test-uuid-1234"),
-            "should use exact ws_path from DevToolsActivePort, got: {}",
-            url
-        );
-        assert_eq!(url, format!("ws://127.0.0.1:{}{}", port, ws_path));
+        match result.unwrap() {
+            AutoConnectTarget::Connected { client, ws_url } => {
+                assert!(
+                    ws_url.contains("test-uuid-1234"),
+                    "should use exact ws_path from DevToolsActivePort, got: {}",
+                    ws_url
+                );
+                assert_eq!(ws_url, format!("ws://127.0.0.1:{}{}", port, ws_path));
+                client.close().await;
+            }
+            other => panic!("expected reusable Connected client, got: {:?}", other),
+        }
         server.await.unwrap();
     }
 
@@ -4418,7 +4469,13 @@ exec sleep 60
         });
 
         let result = resolve_cdp_from_active_port(port, &ws_path).await;
-        assert_eq!(result, Ok(format!("ws://127.0.0.1:{}{}", port, ws_path)));
+        match result {
+            Ok(AutoConnectTarget::Connected { client, ws_url }) => {
+                assert_eq!(ws_url, format!("ws://127.0.0.1:{}{}", port, ws_path));
+                client.close().await;
+            }
+            other => panic!("expected Connected target after prompt, got: {:?}", other),
+        }
         server.await.unwrap();
     }
 
@@ -4454,12 +4511,16 @@ exec sleep 60
 
         let result = resolve_cdp_from_active_port(port, "/devtools/browser/nonexistent-uuid").await;
         assert!(result.is_ok(), "should fall back to HTTP: {:?}", result);
-        let url = result.unwrap();
-        assert!(
-            url.contains("fallback-uuid"),
-            "should use HTTP discovery fallback, got: {}",
-            url
-        );
+        match result.unwrap() {
+            AutoConnectTarget::Url(url) => {
+                assert!(
+                    url.contains("fallback-uuid"),
+                    "should use HTTP discovery fallback, got: {}",
+                    url
+                );
+            }
+            other => panic!("expected HTTP fallback Url, got: {:?}", other),
+        }
         server.await.unwrap();
     }
 
@@ -4499,7 +4560,11 @@ exec sleep 60
             Duration::from_millis(300),
         )
         .await;
-        assert_eq!(result, Err(ActivePortError::AwaitingApproval));
+        assert!(
+            matches!(result, Err(ActivePortError::AwaitingApproval)),
+            "expected AwaitingApproval, got: {:?}",
+            result
+        );
         assert!(
             !server.await.unwrap(),
             "HTTP discovery must not run while the prompt is open"
@@ -4511,6 +4576,21 @@ exec sleep 60
         let client_floor =
             crate::connection::read_timeout_for(&serde_json::json!({}), "auto-connect-floor");
         assert!(AUTO_CONNECT_WS_VERIFY_TIMEOUT < client_floor);
+    }
+
+    #[tokio::test]
+    async fn loopback_port_refused_distinguishes_dead_vs_listening() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_port = listener.local_addr().unwrap().port();
+        assert!(
+            !is_loopback_port_refused(live_port).await,
+            "a listening port must not be treated as stale"
+        );
+        drop(listener);
+        assert!(
+            is_loopback_port_refused(live_port).await,
+            "a closed port should be detected as refused"
+        );
     }
 
     #[cfg(unix)]
