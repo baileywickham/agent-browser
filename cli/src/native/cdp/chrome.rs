@@ -1718,7 +1718,7 @@ pub async fn auto_connect_cdp() -> Result<AutoConnectTarget, String> {
                 // Probing further would open another prompt (#1365).
                 Err(ActivePortError::AwaitingApproval) => {
                     return Err(format!(
-                        "Chrome is waiting for remote-debugging approval on port {}. Approve the prompt in Chrome and retry.",
+                        "Chrome is waiting for remote-debugging approval on port {}. Do not retry automatically; wait for the user to click Allow in Chrome (set AGENT_BROWSER_CONNECT_TIMEOUT_MS to wait longer).",
                         port
                     ));
                 }
@@ -1754,7 +1754,7 @@ async fn resolve_cdp_from_active_port(
     port: u16,
     ws_path: &str,
 ) -> Result<AutoConnectTarget, ActivePortError> {
-    resolve_cdp_from_active_port_within(port, ws_path, AUTO_CONNECT_WS_VERIFY_TIMEOUT).await
+    resolve_cdp_from_active_port_within(port, ws_path, auto_connect_ws_verify_timeout()).await
 }
 
 #[derive(Debug, PartialEq)]
@@ -1771,10 +1771,28 @@ async fn resolve_cdp_from_active_port_within(
     timeout: Duration,
 ) -> Result<AutoConnectTarget, ActivePortError> {
     let ws_url = format!("ws://127.0.0.1:{}{}", port, ws_path);
-    match verify_ws_endpoint(&ws_url, timeout).await {
-        WsVerify::Live(client) => return Ok(AutoConnectTarget::Connected { client, ws_url }),
-        WsVerify::TimedOut => return Err(ActivePortError::AwaitingApproval),
-        WsVerify::Failed => {}
+
+    // Route through the shared local CDP hub so Chrome prompts once per Chrome
+    // launch instead of once per agent-browser session.
+    if !cfg!(test) && !super::hub::hub_disabled() {
+        match super::hub::connect_via_hub(&ws_url, timeout).await {
+            super::hub::HubConnectOutcome::Connected(client, hub_ws) => {
+                return Ok(AutoConnectTarget::Connected {
+                    client,
+                    ws_url: hub_ws,
+                });
+            }
+            super::hub::HubConnectOutcome::AwaitingApproval => {
+                return Err(ActivePortError::AwaitingApproval);
+            }
+            super::hub::HubConnectOutcome::Failed => {}
+        }
+    } else {
+        match verify_ws_endpoint(&ws_url, timeout).await {
+            WsVerify::Live(client) => return Ok(AutoConnectTarget::Connected { client, ws_url }),
+            WsVerify::TimedOut => return Err(ActivePortError::AwaitingApproval),
+            WsVerify::Failed => {}
+        }
     }
 
     // Pre-M144 fallback: HTTP endpoints (/json/version, /json/list, etc.)
@@ -1788,12 +1806,28 @@ async fn resolve_cdp_from_active_port_within(
     )))
 }
 
-/// How long `--auto-connect` keeps the direct WebSocket handshake open.
-/// Chrome 144+ holds the handshake while it shows the remote-debugging
-/// permission prompt, so this must leave time to approve it (#1365). It stays
-/// below the client's 30s read timeout (`connection::read_timeout_for`) so the
-/// daemon answers before the client gives up and retries.
+/// How long `--auto-connect` keeps the direct WebSocket handshake open by
+/// default. Chrome 144+ holds the handshake while it shows the remote-debugging
+/// permission prompt, so this leaves time to approve it (#1365) while staying
+/// below the client's 30s read timeout (`connection::read_timeout_for`).
+/// Override with `AGENT_BROWSER_CONNECT_TIMEOUT_MS` (5000..=300000) to wait
+/// longer for manual approval (#2824).
 const AUTO_CONNECT_WS_VERIFY_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const ENV_CONNECT_TIMEOUT_MS: &str = "AGENT_BROWSER_CONNECT_TIMEOUT_MS";
+const MIN_CONNECT_TIMEOUT_MS: u64 = 5_000;
+const MAX_CONNECT_TIMEOUT_MS: u64 = 300_000;
+
+pub(crate) fn configured_connect_timeout() -> Option<Duration> {
+    let raw = std::env::var(ENV_CONNECT_TIMEOUT_MS).ok()?;
+    let ms: u64 = raw.trim().parse().ok()?;
+    Some(Duration::from_millis(
+        ms.clamp(MIN_CONNECT_TIMEOUT_MS, MAX_CONNECT_TIMEOUT_MS),
+    ))
+}
+
+pub(crate) fn auto_connect_ws_verify_timeout() -> Duration {
+    configured_connect_timeout().unwrap_or(AUTO_CONNECT_WS_VERIFY_TIMEOUT)
+}
 
 enum WsVerify {
     Live(Box<CdpClient>),
@@ -4576,6 +4610,16 @@ exec sleep 60
         let client_floor =
             crate::connection::read_timeout_for(&serde_json::json!({}), "auto-connect-floor");
         assert!(AUTO_CONNECT_WS_VERIFY_TIMEOUT < client_floor);
+    }
+
+    #[test]
+    fn configured_connect_timeout_extends_client_read_timeout() {
+        let env = crate::test_utils::EnvGuard::new(&[ENV_CONNECT_TIMEOUT_MS]);
+        env.set(ENV_CONNECT_TIMEOUT_MS, "90000");
+        assert_eq!(auto_connect_ws_verify_timeout(), Duration::from_secs(90));
+        let client_timeout =
+            crate::connection::read_timeout_for(&serde_json::json!({}), "auto-connect-custom");
+        assert!(client_timeout >= Duration::from_secs(100));
     }
 
     #[tokio::test]

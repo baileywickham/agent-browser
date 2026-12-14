@@ -6220,8 +6220,13 @@ async fn apply_tab_binding_on_attach(state: &mut DaemonState) -> Result<bool, St
                 // lifecycle-dependent commands such as navigate hang. The tab
                 // may have been discarded by Memory Saver, so revive it before
                 // enabling domains instead of hanging on Page.enable.
-                if let Some(ref mgr) = state.browser {
+                if let Some(ref mut mgr) = state.browser {
                     mgr.revive_and_enable_active().await?;
+                    if pin {
+                        // Keep pinned background tabs unthrottled so modals and
+                        // async loaders do not stall behind Chrome visibility limits.
+                        let _ = mgr.set_tab_keep(None, super::browser::TabKeep::Live).await;
+                    }
                 }
             }
             if restored || pin {
@@ -6243,6 +6248,8 @@ async fn apply_tab_binding_on_attach(state: &mut DaemonState) -> Result<bool, St
                 // start it on a fresh one.
                 if let Some(ref mut mgr) = state.browser {
                     mgr.tab_new(None, None).await?;
+                    // Keep pinned background tabs unthrottled by default.
+                    let _ = mgr.set_tab_keep(None, super::browser::TabKeep::Live).await;
                 }
                 true
             } else {
@@ -10718,6 +10725,12 @@ async fn handle_launch_inner_prepared(
                 "launched": true,
                 "relaunchedBrowser": had_browser_before_launch,
             });
+            if let Some(ref mgr) = state.browser {
+                if !mgr.owns_browser() {
+                    result["attached"] = json!(true);
+                    result["pageCount"] = json!(mgr.page_count());
+                }
+            }
             if let (Some(result), Some(extras)) = (result.as_object_mut(), extras.as_object()) {
                 result.extend(extras.clone());
             }
@@ -10814,6 +10827,23 @@ pub(super) async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Res
         .ok_or("Missing 'url' parameter")?;
 
     state.ensure_navigation_allowed(url).await?;
+
+    // When a pinned session's old tab is gone, an explicit `open <url>`
+    // (`navigate`) re-binds to a fresh pinned tab instead of failing with
+    // `tab_gone`, while stateful commands (`click`, `fill`, `snapshot`, `eval`)
+    // continue to fail loudly.
+    if state.pin_tab
+        && state
+            .browser
+            .as_ref()
+            .is_some_and(BrowserManager::bound_target_is_gone)
+    {
+        if let Some(ref mut mgr) = state.browser {
+            mgr.tab_new(None, None).await?;
+            let _ = mgr.set_tab_keep(None, super::browser::TabKeep::Live).await;
+        }
+        let _ = maybe_persist_tab_binding(state);
+    }
 
     let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
 

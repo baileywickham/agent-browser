@@ -1593,10 +1593,13 @@ pub fn settings_notices(data: &serde_json::Value) -> Vec<String> {
     let launch_effect = match (
         lifecycle["relaunchedBrowser"].as_bool(),
         lifecycle["launched"].as_bool(),
+        lifecycle["attached"].as_bool(),
     ) {
-        (Some(true), _) => "relaunched browser",
-        (_, Some(true)) => "launched browser",
-        (Some(false), Some(false)) => "closed browser",
+        (Some(true), _, Some(true)) => "reattached to browser",
+        (Some(true), _, _) => "relaunched browser",
+        (_, Some(true), Some(true)) => "attached to browser",
+        (_, Some(true), _) => "launched browser",
+        (Some(false), Some(false), _) => "closed browser",
         _ => "applied",
     };
     let show = |value: &serde_json::Value| match value {
@@ -3134,7 +3137,15 @@ fn lifecycle_note_parts(data: &serde_json::Value) -> Vec<String> {
             parts.push("relaunched browser".to_string());
         }
     } else if launched && !reused && !settings_notices_explain_launch(lifecycle) {
-        parts.push("launched browser".to_string());
+        if lifecycle.get("attached").and_then(|v| v.as_bool()) == Some(true) {
+            match lifecycle.get("pageCount").and_then(|v| v.as_u64()) {
+                Some(1) => parts.push("attached to browser (1 tab)".to_string()),
+                Some(n) => parts.push(format!("attached to browser ({n} tabs)")),
+                None => parts.push("attached to browser".to_string()),
+            }
+        } else {
+            parts.push("launched browser".to_string());
+        }
     }
 
     if let Some(status) = lifecycle.get("restoreStatus").and_then(|v| v.as_str()) {
@@ -9460,5 +9471,32 @@ hydration: -  phases: 0  hydratedComponents: 0"
             "path": "/tmp/report.pdf"
         });
         assert!(super::format_state_show_text(&download).is_none());
+    }
+
+    #[test]
+    fn lifecycle_note_distinguishes_attached_vs_launched() {
+        let attached = serde_json::json!({
+            "lifecycle": { "launched": true, "attached": true, "pageCount": 12 }
+        });
+        assert_eq!(
+            super::lifecycle_note_parts(&attached),
+            vec!["attached to browser (12 tabs)".to_string()]
+        );
+
+        let attached_one = serde_json::json!({
+            "lifecycle": { "launched": true, "attached": true, "pageCount": 1 }
+        });
+        assert_eq!(
+            super::lifecycle_note_parts(&attached_one),
+            vec!["attached to browser (1 tab)".to_string()]
+        );
+
+        let headless = serde_json::json!({
+            "lifecycle": { "launched": true }
+        });
+        assert_eq!(
+            super::lifecycle_note_parts(&headless),
+            vec!["launched browser".to_string()]
+        );
     }
 }

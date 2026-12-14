@@ -1619,6 +1619,9 @@ pub(crate) fn read_timeout_for(cmd: &Value, session: &str) -> Duration {
         op_ms = op_ms.max(cmd.get("duration").and_then(Value::as_u64).unwrap_or(0));
     }
     let mut budget = Duration::from_millis(op_ms.saturating_add(10_000).max(30_000));
+    if let Some(connect_wait) = crate::native::cdp::chrome::configured_connect_timeout() {
+        budget = budget.max(connect_wait + Duration::from_secs(10));
+    }
     if cold_starts_browser(action) {
         budget = budget.max(cold_start_budget(cmd, session, op_ms));
     }
