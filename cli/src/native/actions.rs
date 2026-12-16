@@ -6292,18 +6292,14 @@ async fn apply_tab_binding_on_attach_or_rollback(state: &mut DaemonState) -> Res
 // Auto-launch
 // ---------------------------------------------------------------------------
 
-/// Open a fresh tab so auto-connect navigations don't hijack the user's
-/// existing tabs. Used when no persisted binding re-established a tab.
+/// Open a fresh background tab so auto-connect navigations don't hijack the
+/// user's existing tabs or foreground Chrome. Used when no persisted binding
+/// re-established a tab.
 async fn open_fresh_tab_for_auto_connect(state: &mut DaemonState) -> Result<(), String> {
     let Some(ref mut mgr) = state.browser else {
         return Ok(());
     };
     mgr.tab_new(None, None).await?;
-    let session_id = mgr.active_session_id()?.to_string();
-    let _ = mgr
-        .client
-        .send_command("Page.bringToFront", None, Some(&session_id))
-        .await;
     // Best effort: a failed write is retried after the next command.
     let _ = maybe_persist_tab_binding(state);
     Ok(())

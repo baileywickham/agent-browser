@@ -887,6 +887,10 @@ pub struct BrowserManager {
     pages: Vec<PageInfo>,
     /// Background mode per CDP target id. A tab without an entry is throttled.
     tab_keep: HashMap<String, TabKeep>,
+    /// Target id temporarily given focus emulation because it is the active
+    /// command target of an attached browser (released on switch unless its
+    /// explicit `tab_keep` mode is `Live`).
+    active_bg_focus_target: Option<String>,
     /// CDP sessions retained for observed pages so network controls (domain
     /// filter, proxy auth) can run on a peer-pinned tab without adopting it.
     /// Keyed by target id. A session is only reused when the peer releases the
@@ -1170,6 +1174,7 @@ impl BrowserManager {
                 ws_url,
                 pages: Vec::new(),
                 tab_keep: HashMap::new(),
+                active_bg_focus_target: None,
                 observed_control_sessions: HashMap::new(),
                 active_page_index: 0,
                 download_path: download_path.clone(),
@@ -1467,6 +1472,7 @@ impl BrowserManager {
             ws_url,
             pages: Vec::new(),
             tab_keep: HashMap::new(),
+            active_bg_focus_target: None,
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
             download_path: None,
@@ -1538,17 +1544,7 @@ impl BrowserManager {
 
         if page_targets.is_empty() {
             // Create a new tab
-            let result: CreateTargetResult = self
-                .client
-                .send_command_typed(
-                    "Target.createTarget",
-                    &CreateTargetParams {
-                        url: "about:blank".to_string(),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .await?;
+            let result = self.create_target("about:blank").await?;
 
             let attach_result: AttachToTargetResult = self
                 .client
@@ -1862,19 +1858,86 @@ impl BrowserManager {
         }
     }
 
-    /// Create and attach a blank target, returning `(target_id, session_id)`.
-    async fn open_blank_target(&self) -> Result<(String, String), String> {
-        let created: CreateTargetResult = self
-            .client
+    /// Create a page target via `Target.createTarget`. When attached to an
+    /// external browser (`!self.owns_browser()`), request `background: true`
+    /// so Chrome does not raise its window or switch away from the user's
+    /// active tab, stepping down to plain params only if the browser rejects
+    /// the `background` parameter itself.
+    async fn create_target(&self, url: &str) -> Result<CreateTargetResult, String> {
+        if !self.owns_browser() {
+            let background = CreateTargetParams {
+                url: url.to_string(),
+                background: Some(true),
+                hidden: None,
+            };
+            match self
+                .client
+                .send_command_typed("Target.createTarget", &background, None)
+                .await
+            {
+                Err(error) if Self::is_unsupported_background_param_error(&error) => {}
+                result => return result,
+            }
+        }
+        self.client
             .send_command_typed(
                 "Target.createTarget",
                 &CreateTargetParams {
-                    url: "about:blank".to_string(),
+                    url: url.to_string(),
                     ..Default::default()
                 },
                 None,
             )
-            .await?;
+            .await
+    }
+
+    fn is_unsupported_background_param_error(error: &str) -> bool {
+        let Some(msg) = error.strip_prefix("CDP error (Target.createTarget): ") else {
+            return false;
+        };
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("invalid param") || lower.contains("unknown param")
+    }
+
+    /// Keep the active command target of an attached browser unthrottled while
+    /// Chrome stays in the background, without clobbering explicit `tab keep`
+    /// modes on tabs we switch away from.
+    async fn activate_background_target(&mut self, index: usize) {
+        if self.owns_browser() {
+            return;
+        }
+        let Some(next) = self.pages.get(index) else {
+            return;
+        };
+        let next_target = next.target_id.clone();
+        let next_session = next.session_id.clone();
+
+        if let Some(prev_target) = self.active_bg_focus_target.take() {
+            if prev_target != next_target && self.tab_keep_of(&prev_target) != TabKeep::Live {
+                if let Some(prev_sid) = self
+                    .pages
+                    .iter()
+                    .find(|p| p.target_id == prev_target && !self.is_observed_page(p))
+                    .map(|p| p.session_id.clone())
+                {
+                    let _ = self.apply_keep(&prev_sid, TabKeep::Live, false).await;
+                }
+            }
+        }
+
+        if self.tab_keep_of(&next_target) != TabKeep::Live
+            && self
+                .apply_keep(&next_session, TabKeep::Live, true)
+                .await
+                .is_ok()
+        {
+            self.active_bg_focus_target = Some(next_target);
+        }
+    }
+
+    /// Create and attach a blank target, returning `(target_id, session_id)`.
+    async fn open_blank_target(&self) -> Result<(String, String), String> {
+        let created = self.create_target("about:blank").await?;
         let attach: AttachToTargetResult = self
             .client
             .send_command_typed(
@@ -2622,6 +2685,7 @@ impl BrowserManager {
             ws_url,
             pages: Vec::new(),
             tab_keep: HashMap::new(),
+            active_bg_focus_target: None,
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
             download_path: None,
@@ -2739,17 +2803,7 @@ impl BrowserManager {
             return Ok(());
         }
 
-        let result: CreateTargetResult = self
-            .client
-            .send_command_typed(
-                "Target.createTarget",
-                &CreateTargetParams {
-                    url: "about:blank".to_string(),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await?;
+        let result = self.create_target("about:blank").await?;
 
         let attach_result: AttachToTargetResult = self
             .client
@@ -2778,6 +2832,7 @@ impl BrowserManager {
         self.active_page_index = index;
         self.bind_active_target();
         self.enable_domains(&attach_result.session_id).await?;
+        self.activate_background_target(index).await;
 
         Ok(())
     }
@@ -2899,7 +2954,8 @@ impl BrowserManager {
         let result = json!({ "tabId": tab, "label": page.label, "keep": keep.as_str() });
         let target_id = self.pages[index].target_id.clone();
         let current = self.tab_keep_of(&target_id);
-        if keep == current {
+        let temp_bg_focused = self.active_bg_focus_target.as_deref() == Some(target_id.as_str());
+        if keep == current && !temp_bg_focused {
             return Ok(result);
         }
         if keep == TabKeep::Frozen && self.is_active_index(index) {
@@ -2914,6 +2970,15 @@ impl BrowserManager {
             self.attach_observed_page(index).await?;
         }
         let session_id = self.pages[index].session_id.clone();
+
+        if temp_bg_focused && keep == TabKeep::Throttled {
+            self.apply_keep(&session_id, TabKeep::Live, false).await?;
+            self.active_bg_focus_target = None;
+            return Ok(result);
+        }
+        if temp_bg_focused && keep == TabKeep::Live {
+            self.active_bg_focus_target = None;
+        }
 
         self.apply_keep(&session_id, current, false).await?;
         let entered = async {
@@ -3135,17 +3200,7 @@ impl BrowserManager {
 
         let target_url = url.unwrap_or("about:blank");
 
-        let result: CreateTargetResult = self
-            .client
-            .send_command_typed(
-                "Target.createTarget",
-                &CreateTargetParams {
-                    url: target_url.to_string(),
-                    ..Default::default()
-                },
-                None,
-            )
-            .await?;
+        let result = self.create_target(target_url).await?;
 
         let attach: AttachToTargetResult = self
             .client
@@ -3177,6 +3232,7 @@ impl BrowserManager {
         });
         self.active_page_index = index;
         self.bind_active_target();
+        self.activate_background_target(index).await;
 
         Ok(json!({
             "tabId": format_tab_id(tab_id),
@@ -3231,11 +3287,25 @@ impl BrowserManager {
         // An explicit switch re-binds the session and clears any tab_gone.
         self.bind_active_target();
 
-        // Bring tab to front
-        let _ = self
-            .client
-            .send_command("Page.bringToFront", None, Some(&session_id))
-            .await;
+        // Bring tab to front only when this session owns the browser; on an
+        // attached live browser (`--auto-connect` / `--cdp`), resume lifecycle
+        // and focus-emulate the active background target without raising Chrome.
+        if self.owns_browser() {
+            let _ = self
+                .client
+                .send_command("Page.bringToFront", None, Some(&session_id))
+                .await;
+        } else {
+            if self
+                .apply_keep(&session_id, TabKeep::Frozen, false)
+                .await
+                .is_ok()
+                && self.tab_keep_of(&target_id) == TabKeep::Frozen
+            {
+                self.tab_keep.remove(&target_id);
+            }
+            self.activate_background_target(index).await;
+        }
 
         // A dialog-blocked tab cannot answer script evaluation until the dialog
         // is resolved, so fall back to the last known url/title instead of
@@ -4224,6 +4294,7 @@ async fn initialize_lightpanda_manager(
             ws_url: ws_url.clone(),
             pages: Vec::new(),
             tab_keep: HashMap::new(),
+            active_bg_focus_target: None,
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
             download_path: None,
@@ -4354,6 +4425,7 @@ async fn initialize_obscura_manager(
             ws_url: ws_url.clone(),
             pages: Vec::new(),
             tab_keep: HashMap::new(),
+            active_bg_focus_target: None,
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
             download_path: None,
@@ -6233,6 +6305,7 @@ mod tests {
             ws_url,
             pages,
             tab_keep: HashMap::new(),
+            active_bg_focus_target: None,
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
             download_path: None,
@@ -6296,6 +6369,7 @@ mod tests {
             ws_url: format!("ws://{}", addr),
             pages: Vec::new(),
             tab_keep: HashMap::new(),
+            active_bg_focus_target: None,
             observed_control_sessions: HashMap::new(),
             active_page_index: 0,
             download_path: None,
@@ -9369,5 +9443,213 @@ mod tests {
         assert_eq!(mgr.pages.len(), 1);
         assert_eq!(mgr.ws_url, url);
         let _ = mgr.close().await;
+    }
+
+    /// Attached sessions (`!owns_browser()`) open new tabs with `background: true`,
+    /// step down to plain params only on unsupported-parameter errors, and keep
+    /// server errors from retrying as a foreground tab.
+    #[tokio::test]
+    async fn attached_tab_new_requests_background_and_falls_back_only_on_param_error() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        #[derive(Clone, Copy)]
+        enum Mode {
+            Accept,
+            InvalidParam,
+            ServerError,
+        }
+
+        let run_case = |mode: Mode| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let seen_create_params = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = std::sync::Arc::clone(&seen_create_params);
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let command: Value = serde_json::from_str(&text).unwrap();
+                    let method = command["method"].as_str().unwrap_or_default();
+                    let reply = match method {
+                        "Target.createTarget" => {
+                            let params = command["params"].clone();
+                            let has_bg = params.get("background").is_some();
+                            recorded.lock().unwrap().push(params);
+                            match (mode, has_bg) {
+                                (Mode::InvalidParam, true) => json!({
+                                    "id": command["id"],
+                                    "error": { "code": -32602, "message": "Invalid parameters" }
+                                }),
+                                (Mode::ServerError, true) => json!({
+                                    "id": command["id"],
+                                    "error": { "code": -32000, "message": "Internal error" }
+                                }),
+                                _ => {
+                                    json!({ "id": command["id"], "result": { "targetId": "T-BG" } })
+                                }
+                            }
+                        }
+                        "Target.attachToTarget" => {
+                            json!({ "id": command["id"], "result": { "sessionId": "S-BG" } })
+                        }
+                        _ => json!({ "id": command["id"], "result": {} }),
+                    };
+                    ws.send(Message::Text(reply.to_string())).await.unwrap();
+                }
+            });
+
+            let client = CdpClient::connect(&url).await.unwrap();
+            let mut mgr = test_manager_from(
+                client,
+                url.clone(),
+                vec![page(1, TARGET_A, "https://example.test")],
+            );
+            assert!(!mgr.owns_browser());
+            let outcome = mgr.tab_new(Some("https://bg.example"), None).await;
+            server.abort();
+            let params = seen_create_params.lock().unwrap().clone();
+            (outcome, params)
+        };
+
+        let (ok, normal) = run_case(Mode::Accept).await;
+        assert!(ok.is_ok(), "{ok:?}");
+        assert_eq!(
+            normal,
+            vec![json!({ "url": "https://bg.example", "background": true })]
+        );
+
+        let (ok, fallback) = run_case(Mode::InvalidParam).await;
+        assert!(ok.is_ok(), "{ok:?}");
+        assert_eq!(
+            fallback,
+            vec![
+                json!({ "url": "https://bg.example", "background": true }),
+                json!({ "url": "https://bg.example" }),
+            ]
+        );
+
+        let (err, server_err) = run_case(Mode::ServerError).await;
+        assert!(
+            err.as_ref().is_err_and(|e| e.contains("Internal error")),
+            "server error must surface unchanged, got: {err:?}"
+        );
+        assert_eq!(
+            server_err,
+            vec![json!({ "url": "https://bg.example", "background": true })],
+            "server error must not retry without background: true"
+        );
+    }
+
+    /// Attached sessions must not call `Page.bringToFront` on `tab_switch`, must
+    /// resume lifecycle (`Page.setWebLifecycleState`) so a tab frozen by another
+    /// session wakes up, and must keep the active background target unthrottled
+    /// while releasing temporary focus emulation when switching away.
+    #[tokio::test]
+    async fn attached_tab_switch_resumes_lifecycle_and_rotates_focus_without_bring_to_front() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let events =
+            std::sync::Arc::new(std::sync::Mutex::new(
+                Vec::<(String, Option<String>, Value)>::new(),
+            ));
+        let recorded = std::sync::Arc::clone(&events);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let method = command["method"].as_str().unwrap_or_default().to_string();
+                let sid = command["sessionId"].as_str().map(str::to_string);
+                let params = command["params"].clone();
+                recorded.lock().unwrap().push((method.clone(), sid, params));
+                let result = match method.as_str() {
+                    "Target.createTarget" => json!({ "targetId": "T-NEW" }),
+                    "Target.attachToTarget" => json!({ "sessionId": "S-NEW" }),
+                    "Runtime.evaluate" => json!({
+                        "result": { "type": "string", "value": "https://b.example" }
+                    }),
+                    _ => json!({}),
+                };
+                let reply = json!({ "id": command["id"], "result": result });
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+
+        let client = CdpClient::connect(&url).await.unwrap();
+        let mut mgr = test_manager_from(
+            client,
+            url.clone(),
+            vec![
+                page(1, TARGET_A, "https://a.example"),
+                page(2, TARGET_B, "https://b.example"),
+            ],
+        );
+        assert!(!mgr.owns_browser());
+
+        // `tab_new` enables temporary focus emulation on the new background tab.
+        mgr.tab_new(Some("https://new.example"), None)
+            .await
+            .unwrap();
+        // Switching to tab B releases focus emulation on T-NEW, resumes lifecycle on B,
+        // and enables focus emulation on B — without calling `Page.bringToFront`.
+        mgr.tab_switch(1, None).await.unwrap();
+
+        // Explicit `tab keep throttled` on the active attached tab must send
+        // `Emulation.setFocusEmulationEnabled(false)` despite default Throttled mode.
+        mgr.set_tab_keep(None, TabKeep::Throttled).await.unwrap();
+
+        let sent = events.lock().unwrap().clone();
+        assert!(
+            !sent.iter().any(|(m, _, _)| m == "Page.bringToFront"),
+            "attached tab_switch must not call Page.bringToFront, saw: {sent:?}"
+        );
+        assert!(
+            sent.iter().any(|(m, sid, p)| {
+                m == "Page.setWebLifecycleState"
+                    && sid.as_deref() == Some("session-2")
+                    && p == &json!({ "state": "active" })
+            }),
+            "attached tab_switch must resume lifecycle on the selected tab, saw: {sent:?}"
+        );
+        assert!(
+            sent.iter().any(|(m, sid, p)| {
+                m == "Emulation.setFocusEmulationEnabled"
+                    && sid.as_deref() == Some("S-NEW")
+                    && p == &json!({ "enabled": true })
+            }),
+            "attached tab_new must enable focus emulation on the new tab, saw: {sent:?}"
+        );
+        assert!(
+            sent.iter().any(|(m, sid, p)| {
+                m == "Emulation.setFocusEmulationEnabled"
+                    && sid.as_deref() == Some("S-NEW")
+                    && p == &json!({ "enabled": false })
+            }),
+            "switching away must release temporary focus emulation on the prior tab, saw: {sent:?}"
+        );
+        assert!(
+            sent.iter().any(|(m, sid, p)| {
+                m == "Emulation.setFocusEmulationEnabled"
+                    && sid.as_deref() == Some("session-2")
+                    && p == &json!({ "enabled": true })
+            }),
+            "attached tab_switch must enable focus emulation on the newly active tab, saw: {sent:?}"
+        );
+        assert!(
+            sent.iter().any(|(m, sid, p)| {
+                m == "Emulation.setFocusEmulationEnabled"
+                    && sid.as_deref() == Some("session-2")
+                    && p == &json!({ "enabled": false })
+            }),
+            "explicit tab keep throttled must disable temporary focus emulation, saw: {sent:?}"
+        );
+
+        server.abort();
     }
 }
